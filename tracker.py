@@ -7,6 +7,8 @@ YouTube Lo-Fi BGM Channel Tracker
 import os
 import json
 import datetime
+import base64
+import urllib.request
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from google.oauth2 import service_account
@@ -17,6 +19,7 @@ YOUTUBE_API_KEY    = os.environ.get("YOUTUBE_API_KEY", "")
 SPREADSHEET_ID     = os.environ.get("SPREADSHEET_ID", "")
 SHEET_NAME         = os.environ.get("SHEET_NAME", "BGMチャンネルリスト")
 SERVICE_ACCOUNT_JSON = os.environ.get("SERVICE_ACCOUNT_JSON", "")  # JSON文字列 or ファイルパス
+ANTHROPIC_API_KEY  = os.environ.get("ANTHROPIC_API_KEY", "")
 
 SEARCH_QUERIES = [
     "lofi hip hop bgm",
@@ -156,10 +159,11 @@ def get_recent_videos(youtube, channel_id, days=DAYS_BACK):
         videos_per_week = round(len(video_ids) / (days / 7), 1)
         freq = f"{videos_per_week}本/週"
 
-        return len(video_ids), avg_views, avg_duration, freq
+        latest_video_id = video_ids[0] if video_ids else None
+        return len(video_ids), avg_views, avg_duration, freq, latest_video_id
     except HttpError as e:
         print(f"[WARN] video fetch error for {channel_id}: {e}")
-        return 0, 0, "—", "—"
+        return 0, 0, "—", "—", None
 
 
 def check_monetization(channel):
@@ -211,8 +215,8 @@ def summarize_channel(channel):
     return " / ".join(traits)
 
 
-def analyze_thumbnail_style(channel):
-    """サムネイルスタイルをキーワード・タイトルから推定"""
+def _analyze_thumbnail_text_fallback(channel):
+    """APIキー未設定時のテキストベースフォールバック"""
     desc = channel["snippet"].get("description", "").lower()
     title = channel["snippet"].get("title", "").lower()
     keywords = channel.get("brandingSettings", {}).get("channel", {}).get("keywords", "").lower()
@@ -234,6 +238,60 @@ def analyze_thumbnail_style(channel):
     if not styles:
         styles.append("シンプル・ミニマル系")
     return " / ".join(styles)
+
+
+def analyze_thumbnail_style(channel, video_id=None):
+    """Claude Vision APIでサムネイルを分析して映画・雑誌的な世界観で言語化する"""
+    if not ANTHROPIC_API_KEY or not video_id:
+        return _analyze_thumbnail_text_fallback(channel)
+
+    try:
+        import anthropic
+
+        thumbnail_url = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+        req = urllib.request.Request(thumbnail_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as response:
+            image_data = base64.standard_b64encode(response.read()).decode("utf-8")
+
+        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+        channel_title = channel["snippet"].get("title", "")
+
+        message = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=150,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/jpeg",
+                                "data": image_data,
+                            },
+                        },
+                        {
+                            "type": "text",
+                            "text": (
+                                f"これはYouTubeのLo-Fi BGMチャンネル「{channel_title}」のサムネイル画像です。\n"
+                                "このサムネイルの世界観・雰囲気を、映画・雑誌・アート作品に例えながら"
+                                "感覚的・詩的な日本語で表現してください。\n"
+                                "50〜80文字程度で1文にまとめてください。\n"
+                                "例：「深夜の雨に濡れた東京を舞台にしたインディー映画のような、"
+                                "都会的でメランコリックな余韻が漂うビジュアル」"
+                            ),
+                        },
+                    ],
+                }
+            ],
+        )
+
+        return message.content[0].text.strip()
+
+    except Exception as e:
+        print(f"[WARN] Claude Vision API error: {e}")
+        return _analyze_thumbnail_text_fallback(channel)
 
 
 def analyze_target_persona(channel):
@@ -364,10 +422,10 @@ def main():
             continue
 
         name = ch["snippet"]["title"]
-        monthly_videos, avg_views, avg_duration, freq = get_recent_videos(youtube, ch_id)
+        monthly_videos, avg_views, avg_duration, freq, latest_video_id = get_recent_videos(youtube, ch_id)
         monetization = check_monetization(ch)
         summary = summarize_channel(ch)
-        thumb_style = analyze_thumbnail_style(ch)
+        thumb_style = analyze_thumbnail_style(ch, latest_video_id)
         persona = analyze_target_persona(ch)
 
         if "未確認" in monetization or "要確認" in monetization:
