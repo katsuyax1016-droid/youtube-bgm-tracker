@@ -100,8 +100,21 @@ def get_channel_details(youtube, channel_ids):
     return results
 
 
+def parse_duration(iso_duration):
+    """ISO 8601 duration (PT1H2M3S) を秒数に変換"""
+    import re
+    pattern = r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?"
+    m = re.match(pattern, iso_duration)
+    if not m:
+        return 0
+    h = int(m.group(1) or 0)
+    mi = int(m.group(2) or 0)
+    s = int(m.group(3) or 0)
+    return h * 3600 + mi * 60 + s
+
+
 def get_recent_videos(youtube, channel_id, days=DAYS_BACK):
-    """直近N日の動画一覧と平均再生数を返す"""
+    """直近N日の動画一覧・平均再生数・平均動画時間・週投稿頻度を返す"""
     since = (datetime.datetime.utcnow() - datetime.timedelta(days=days)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
@@ -116,21 +129,37 @@ def get_recent_videos(youtube, channel_id, days=DAYS_BACK):
         ).execute()
         video_ids = [item["id"]["videoId"] for item in res.get("items", [])]
         if not video_ids:
-            return 0, 0
+            return 0, 0, "—", "—"
 
         stats_res = youtube.videos().list(
             id=",".join(video_ids),
-            part="statistics",
+            part="statistics,contentDetails",
         ).execute()
-        views = [
-            int(v["statistics"].get("viewCount", 0))
-            for v in stats_res.get("items", [])
-        ]
+
+        views = []
+        durations_sec = []
+        for v in stats_res.get("items", []):
+            views.append(int(v["statistics"].get("viewCount", 0)))
+            dur = v.get("contentDetails", {}).get("duration", "PT0S")
+            durations_sec.append(parse_duration(dur))
+
         avg_views = int(sum(views) / len(views)) if views else 0
-        return len(video_ids), avg_views
+
+        # 平均動画時間（分:秒）
+        if durations_sec:
+            avg_sec = int(sum(durations_sec) / len(durations_sec))
+            avg_duration = f"{avg_sec // 60}分{avg_sec % 60:02d}秒"
+        else:
+            avg_duration = "—"
+
+        # 週投稿頻度
+        videos_per_week = round(len(video_ids) / (days / 7), 1)
+        freq = f"{videos_per_week}本/週"
+
+        return len(video_ids), avg_views, avg_duration, freq
     except HttpError as e:
         print(f"[WARN] video fetch error for {channel_id}: {e}")
-        return 0, 0
+        return 0, 0, "—", "—"
 
 
 def check_monetization(channel):
@@ -158,9 +187,7 @@ def check_monetization(channel):
 def summarize_channel(channel):
     """チャンネルの特徴・強みを要約"""
     desc = channel["snippet"].get("description", "")[:200]
-    title = channel["snippet"].get("title", "")
     keywords = channel.get("brandingSettings", {}).get("channel", {}).get("keywords", "")
-    subs = int(channel["statistics"].get("subscriberCount", 0))
     videos = int(channel["statistics"].get("videoCount", 0))
 
     traits = []
@@ -179,23 +206,72 @@ def summarize_channel(channel):
         traits.append("24時間配信")
     if videos >= 100:
         traits.append(f"動画豊富({videos}本以上)")
-
     if not traits:
         traits.append("BGMチャンネル")
+    return " / ".join(traits)
 
-    return " / ".join(traits) if traits else "Lo-Fi BGM"
+
+def analyze_thumbnail_style(channel):
+    """サムネイルスタイルをキーワード・タイトルから推定"""
+    desc = channel["snippet"].get("description", "").lower()
+    title = channel["snippet"].get("title", "").lower()
+    keywords = channel.get("brandingSettings", {}).get("channel", {}).get("keywords", "").lower()
+    text = desc + " " + title + " " + keywords
+
+    styles = []
+    if any(k in text for k in ["anime", "アニメ", "girl", "少女", "kawaii"]):
+        styles.append("アニメ・イラスト系")
+    if any(k in text for k in ["pixel", "ピクセル", "retro", "8bit"]):
+        styles.append("ピクセルアート系")
+    if any(k in text for k in ["nature", "自然", "forest", "rain", "café", "cafe", "カフェ"]):
+        styles.append("自然・カフェ系")
+    if any(k in text for k in ["aesthetic", "vibe", "chill", "dark", "night"]):
+        styles.append("ダーク・チルアウト系")
+    if any(k in text for k in ["cat", "猫", "dog", "animal", "capybara"]):
+        styles.append("動物キャラ系")
+    if any(k in text for k in ["japan", "tokyo", "japanese", "日本", "東京"]):
+        styles.append("日本・和風テイスト")
+    if not styles:
+        styles.append("シンプル・ミニマル系")
+    return " / ".join(styles)
+
+
+def analyze_target_persona(channel):
+    """ターゲットペルソナをチャンネル情報から推定"""
+    desc = channel["snippet"].get("description", "").lower()
+    title = channel["snippet"].get("title", "").lower()
+    keywords = channel.get("brandingSettings", {}).get("channel", {}).get("keywords", "").lower()
+    text = desc + " " + title + " " + keywords
+
+    personas = []
+    if any(k in text for k in ["study", "勉強", "受験", "exam", "homework"]):
+        personas.append("受験生・学生")
+    if any(k in text for k in ["work", "作業", "仕事", "office", "coding", "programming"]):
+        personas.append("社会人・在宅ワーカー")
+    if any(k in text for k in ["sleep", "睡眠", "relax", "リラックス", "休憩", "meditation"]):
+        personas.append("リラックス・睡眠ユーザー")
+    if any(k in text for k in ["game", "gaming", "ゲーム", "stream"]):
+        personas.append("ゲーマー")
+    if any(k in text for k in ["cafe", "カフェ", "coffee", "コーヒー"]):
+        personas.append("カフェ好き")
+    if any(k in text for k in ["japan", "japanese", "日本", "anime", "アニメ"]):
+        personas.append("日本文化ファン・アニメファン")
+    if not personas:
+        personas.append("BGM・音楽好き全般")
+    return " / ".join(personas)
 
 
 def ensure_sheet_header(sheets_svc):
     """シートにヘッダー行がなければ追加"""
     header = [[
         "チャンネル名", "登録者数", "月間投稿本数", "平均再生数",
-        "チャンネルの特徴・強み", "URL", "収益化状況", "調査日"
+        "チャンネルの特徴・強み", "URL", "収益化状況", "調査日",
+        "平均動画時間", "投稿頻度", "サムネイルスタイル", "ターゲットペルソナ"
     ]]
     try:
         res = sheets_svc.spreadsheets().values().get(
             spreadsheetId=SPREADSHEET_ID,
-            range=f"{SHEET_NAME}!A1:H1",
+            range=f"{SHEET_NAME}!A1:L1",
         ).execute()
         if not res.get("values"):
             sheets_svc.spreadsheets().values().update(
@@ -288,9 +364,11 @@ def main():
             continue
 
         name = ch["snippet"]["title"]
-        monthly_videos, avg_views = get_recent_videos(youtube, ch_id)
+        monthly_videos, avg_views, avg_duration, freq = get_recent_videos(youtube, ch_id)
         monetization = check_monetization(ch)
         summary = summarize_channel(ch)
+        thumb_style = analyze_thumbnail_style(ch)
+        persona = analyze_target_persona(ch)
 
         if "未確認" in monetization or "要確認" in monetization:
             unconfirmed_count += 1
@@ -304,9 +382,13 @@ def main():
             url,
             monetization,
             today,
+            avg_duration,
+            freq,
+            thumb_style,
+            persona,
         ]
         new_rows.append(row)
-        print(f"  ✓ {name} | 登録者:{subs:,} | 月間:{monthly_videos}本 | 平均:{avg_views:,}再生")
+        print(f"  ✓ {name} | 登録者:{subs:,} | {freq} | 平均尺:{avg_duration}")
 
     print(f"\n[INFO] 追記対象: {len(new_rows)} チャンネル")
     print(f"[INFO] スキップ（登録者不足）: {skipped_low_subs}")
